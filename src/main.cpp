@@ -95,7 +95,7 @@ void write_modem_command(const char* command) {
     uart_write_bytes(modem, "\r", 1);
 }
 
-bool send_gps_modem_command(const char* command, uint32_t timeout,
+bool send_modem_command(const char* command, uint32_t timeout,
                             std::string* data = nullptr, const char* prefix = "") {
     write_modem_command(command);
     return wait_modem_response(timeout, "OK", data, prefix);
@@ -103,7 +103,7 @@ bool send_gps_modem_command(const char* command, uint32_t timeout,
 
 bool start_gps_modem() {
     for (int i = 0; i < 3; ++i)
-        if (send_gps_modem_command("AT", 700)) return true;
+        if (send_modem_command("AT", 700)) return true;
     ESP_ERROR_CHECK(gpio_set_direction(GPIO_NUM_4, GPIO_MODE_OUTPUT));
     gpio_set_level(GPIO_NUM_4, 0);
     wait_ms(100);
@@ -111,7 +111,7 @@ bool start_gps_modem() {
     wait_ms(1000);
     gpio_set_level(GPIO_NUM_4, 0);
     for (int i = 0; i < 20; ++i)
-        if (send_gps_modem_command("AT", 800)) return true;
+        if (send_modem_command("AT", 800)) return true;
     return false;
 }
 
@@ -164,9 +164,9 @@ bool parse_position(std::string data, Position& position) {
 bool get_gps_position(Position& position) {
     if (!start_gps_modem()) { puts("Brak odpowiedzi modemu na AT."); return false; }
     std::string state;
-    send_gps_modem_command("AT+CGNSSPWR?", 1500, &state, "+CGNSSPWR:");
+    send_modem_command("AT+CGNSSPWR?", 1500, &state, "+CGNSSPWR:");
     state.erase(0, state.find_first_not_of(" "));
-    if (state.compare(0, 1, "1") != 0 && !send_gps_modem_command("AT+CGNSSPWR=1", 10000)) {
+    if (state.compare(0, 1, "1") != 0 && !send_modem_command("AT+CGNSSPWR=1", 10000)) {
         puts("Blad wlaczania GNSS.");
         return false;
     }
@@ -174,11 +174,10 @@ bool get_gps_position(Position& position) {
     const int64_t start = esp_timer_get_time();
     while (esp_timer_get_time() - start < fixTimeoutMs * 1000LL) {
         std::string data;
-        if (send_gps_modem_command("AT+CGPSINFO", 2500, &data, "+CGPSINFO:") &&
+        if (send_modem_command("AT+CGPSINFO", 2500, &data, "+CGPSINFO:") &&
             parse_position(data, position)) {
             printf("Pozycja: %.6f, %.6f (%.2f km/h)\n",
                    position.latitude, position.longitude, position.speed_kmh);
-            printf("https://maps.google.com/?q=%.6f,%.6f\n", position.latitude, position.longitude);
             return true;
         }
         wait_ms(2000);
@@ -192,7 +191,7 @@ bool wait_for_lte() {
     while (esp_timer_get_time() < deadline) {
         std::string registration;
         int mode, status;
-        if (send_gps_modem_command("AT+CEREG?", 1500, &registration, "+CEREG:") &&
+        if (send_modem_command("AT+CEREG?", 1500, &registration, "+CEREG:") &&
             sscanf(registration.c_str(), "%d,%d", &mode, &status) == 2 &&
             (status == 1 || status == 5)) return true;
         wait_ms(1000);
@@ -203,11 +202,11 @@ bool wait_for_lte() {
 bool post_position_json(const char* json, size_t length) {
     const std::string api_header = std::string("AT+HTTPPARA=\"USERDATA\",\"apikey: ") +
                                    telemetry::supabase_publishable_key + "\"";
-    if (!send_gps_modem_command(
+    if (!send_modem_command(
             "AT+HTTPPARA=\"URL\",\"https://welgknrnhjruvfftkvfg.supabase.co/rest/v1/Coordinates\"", 3000) ||
-        !send_gps_modem_command("AT+HTTPPARA=\"CONTENT\",\"application/json\"", 3000) ||
-        !send_gps_modem_command("AT+HTTPPARA=\"SSLCFG\",0", 3000) ||
-        !send_gps_modem_command(api_header.c_str(), 3000)) {
+        !send_modem_command("AT+HTTPPARA=\"CONTENT\",\"application/json\"", 3000) ||
+        !send_modem_command("AT+HTTPPARA=\"SSLCFG\",0", 3000) ||
+        !send_modem_command(api_header.c_str(), 3000)) {
         puts("Blad ustawien HTTP modemu.");
         return false;
     }
@@ -234,7 +233,7 @@ bool post_position_json(const char* json, size_t length) {
     if (status == 715) {
         puts("TLS: modem nie zestawil sesji (715).");
         std::string version;
-        if (send_gps_modem_command("AT+CGMR", 2000, &version, "") && !version.empty()) {
+        if (send_modem_command("AT+CGMR", 2000, &version, "") && !version.empty()) {
             printf("TLS: firmware modemu: %s\n", version.c_str());
         }
         return false;
@@ -247,7 +246,7 @@ bool ensure_modem_ca() {
     std::string certificate;
     const std::string name = std::string("\"") + telemetry::modem_ca_file + "\"";
     const std::string entry = "+CCERTLIST: " + name.substr(0, name.size() - 1);
-    if (!send_gps_modem_command("AT+CCERTLIST", 5000, &certificate, entry.c_str())) {
+    if (!send_modem_command("AT+CCERTLIST", 5000, &certificate, entry.c_str())) {
         puts("TLS: nie udalo sie sprawdzic certyfikatow (AT+CCERTLIST).");
         return false;
     }
@@ -287,7 +286,7 @@ bool sync_modem_clock(const Position& position) {
                             date.substr(0, 2) + "," + time.substr(0, 2) + ":" +
                             time.substr(2, 2) + ":" + time.substr(4, 2) + "+00";
     const std::string command = "AT+CCLK=\"" + utc + "\"";
-    if (!send_gps_modem_command(command.c_str(), 3000)) {
+    if (!send_modem_command(command.c_str(), 3000)) {
         puts("TLS: modem odrzucil ustawienie zegara UTC (AT+CCLK).");
         return false;
     }
@@ -333,7 +332,7 @@ bool send_position(const Position& position) {
 
     if (*telemetry::sim_apn) {
         const std::string apn = std::string("AT+CGDCONT=1,\"IP\",\"") + telemetry::sim_apn + "\"";
-        if (!send_gps_modem_command(apn.c_str(), 3000)) {
+        if (!send_modem_command(apn.c_str(), 3000)) {
             puts("Modem odrzucil konfiguracje APN.");
             return false;
         }
@@ -346,12 +345,12 @@ bool send_position(const Position& position) {
 
     if (!sync_modem_clock(position) || !configure_modem_tls()) return false;
 
-    if (!send_gps_modem_command("AT+HTTPINIT", 120000)) {
+    if (!send_modem_command("AT+HTTPINIT", 120000)) {
         puts("Blad uruchamiania HTTP. Sprawdz transmisje danych i APN.");
         return false;
     }
     const bool sent = post_position_json(json, static_cast<size_t>(length));
-    send_gps_modem_command("AT+HTTPTERM", 3000);
+    send_modem_command("AT+HTTPTERM", 3000);
     return sent;
 }
 
@@ -423,14 +422,14 @@ extern "C" void app_main() {
         read_i2c_reg(ADXL::INT_SOURCE);
         Position position;
         const bool has_fix = get_gps_position(position);
-        send_gps_modem_command("AT+CGNSSPWR=0", 3000);
+        send_modem_command("AT+CGNSSPWR=0", 3000);
         if (has_fix && !send_position(position)) puts("Nie wyslano pozycji.");
     } else {
         puts("Start. Przygotowuje czuwanie.");
     }
 
-    if (send_gps_modem_command("AT", 800)) {
-        if (!send_gps_modem_command("AT+CPOF", 3000)) puts("Brak potwierdzenia wylaczenia modemu.");
+    if (send_modem_command("AT", 800)) {
+        if (!send_modem_command("AT+CPOF", 3000)) puts("Brak potwierdzenia wylaczenia modemu.");
         wait_ms(3000);
     }
 
