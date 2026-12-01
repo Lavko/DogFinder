@@ -1,6 +1,9 @@
 # PlatformIO
 /.pio/
 
+# Local Wi-Fi configuration
+/src/wifi_config.h
+
 # ESP-IDF and CMake build output
 /build/
 /cmake-build-*/

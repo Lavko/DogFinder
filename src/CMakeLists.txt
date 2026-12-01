@@ -1,5 +1,6 @@
-idf_component_register(SRCS "main.cpp" INCLUDE_DIRS "."
-    PRIV_REQUIRES esp_driver_i2c esp_driver_gpio esp_driver_uart esp_timer esp_hw_support)
+idf_component_register(SRCS "adxl345.cpp" "main.cpp" INCLUDE_DIRS "."
+    PRIV_REQUIRES esp_driver_i2c esp_driver_gpio esp_driver_uart esp_timer esp_hw_support
+                  esp_event esp_http_client esp_netif esp_wifi)
 
 set(supabase_ca_file "${CMAKE_CURRENT_SOURCE_DIR}/../supabase-ca.pem")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${supabase_ca_file}")

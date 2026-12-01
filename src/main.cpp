@@ -2,12 +2,24 @@
 #include "driver/gpio.h"
 #include "driver/rtc_io.h"
 #include "driver/uart.h"
+#include "esp_event.h"
+#include "esp_http_client.h"
 #include "esp_mac.h"
+#include "esp_netif.h"
 #include "esp_sleep.h"
+#include "esp_wifi.h"
 #include "telemetry_config.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
 #include "freertos/task.h"
+#include "supabase_ca.h"
+#if __has_include("wifi_config.h")
+#include "wifi_config.h"
+#else
+#include "wifi_config.example.h"
+#endif
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -40,6 +52,14 @@ constexpr uint8_t ACTIVITY_INTERRUPT_ENABLED = 0x10;
 constexpr uint8_t sensor = 0x53;
 constexpr gpio_num_t motionPin = GPIO_NUM_32;
 constexpr uint32_t fixTimeoutMs = 180000;
+constexpr uint32_t retryFixTimeoutMs = 15000;
+constexpr uint32_t wifiConnectTimeoutMs = 5000;
+constexpr double homeLatitude = 51.30721247422633;
+constexpr double homeLongitude = 17.311945053147586;
+constexpr char coordinatesUrl[] = "https://welgknrnhjruvfftkvfg.supabase.co/rest/v1/Coordinates";
+constexpr uint64_t shortSleepUs = 60ULL * 1000000;
+constexpr uint64_t longSleepUs = 30 * shortSleepUs;
+constexpr uint32_t motionWindowMs = 1000;
 constexpr uart_port_t modem = UART_NUM_1;
 i2c_master_dev_handle_t accelerometer;
 
@@ -161,7 +181,7 @@ bool parse_position(std::string data, Position& position) {
     return end != speed && *end == '\0' && knots >= 0 && std::isfinite(position.speed_kmh);
 }
 
-bool get_gps_position(Position& position) {
+bool get_gps_position(Position& position, uint32_t timeout_ms = fixTimeoutMs) {
     if (!start_gps_modem()) { puts("Brak odpowiedzi modemu na AT."); return false; }
     std::string state;
     send_modem_command("AT+CGNSSPWR?", 1500, &state, "+CGNSSPWR:");
@@ -171,18 +191,22 @@ bool get_gps_position(Position& position) {
         return false;
     }
     puts("Ruch. Szukam pozycji GPS...");
-    const int64_t start = esp_timer_get_time();
-    while (esp_timer_get_time() - start < fixTimeoutMs * 1000LL) {
+    const int64_t deadline = esp_timer_get_time() + timeout_ms * 1000LL;
+    while (true) {
+        const int64_t remaining_ms = (deadline - esp_timer_get_time()) / 1000;
+        if (remaining_ms <= 0) break;
         std::string data;
-        if (send_modem_command("AT+CGPSINFO", 2500, &data, "+CGPSINFO:") &&
+        if (send_modem_command("AT+CGPSINFO", std::min<int64_t>(2500, remaining_ms),
+                               &data, "+CGPSINFO:") &&
             parse_position(data, position)) {
             printf("Pozycja: %.6f, %.6f (%.2f km/h)\n",
                    position.latitude, position.longitude, position.speed_kmh);
             return true;
         }
-        wait_ms(2000);
+        const int64_t pause_ms = (deadline - esp_timer_get_time()) / 1000;
+        if (pause_ms > 0) wait_ms(std::min<int64_t>(2000, pause_ms));
     }
-    puts("Brak pozycji w ciagu 3 minut.");
+    printf("Brak pozycji GPS po %lu s.\n", static_cast<unsigned long>(timeout_ms / 1000));
     return false;
 }
 
@@ -202,8 +226,8 @@ bool wait_for_lte() {
 bool post_position_json(const char* json, size_t length) {
     const std::string api_header = std::string("AT+HTTPPARA=\"USERDATA\",\"apikey: ") +
                                    telemetry::supabase_publishable_key + "\"";
-    if (!send_modem_command(
-            "AT+HTTPPARA=\"URL\",\"https://welgknrnhjruvfftkvfg.supabase.co/rest/v1/Coordinates\"", 3000) ||
+    const std::string url = std::string("AT+HTTPPARA=\"URL\",\"") + coordinatesUrl + "\"";
+    if (!send_modem_command(url.c_str(), 3000) ||
         !send_modem_command("AT+HTTPPARA=\"CONTENT\",\"application/json\"", 3000) ||
         !send_modem_command("AT+HTTPPARA=\"SSLCFG\",0", 3000) ||
         !send_modem_command(api_header.c_str(), 3000)) {
@@ -317,18 +341,24 @@ bool configure_modem_tls() {
     return true;
 }
 
-bool send_position(const Position& position) {
+std::string position_json(const Position& position, bool is_wifi) {
     uint8_t mac[6];
-    if (esp_efuse_mac_get_default(mac) != ESP_OK) return false;
+    if (esp_efuse_mac_get_default(mac) != ESP_OK) return {};
     char json[160];
     const int length = snprintf(
         json, sizeof(json),
         "{\"device_id\":\"esp32-%02x%02x%02x%02x%02x%02x\","
-        "\"latitude\":%.6f,\"longitude\":%.6f,\"speed\":%.2f}",
+        "\"latitude\":%.14f,\"longitude\":%.14f,\"speed\":%.2f,\"isWifi\":%s}",
         unsigned(mac[0]), unsigned(mac[1]), unsigned(mac[2]),
         unsigned(mac[3]), unsigned(mac[4]), unsigned(mac[5]),
-        position.latitude, position.longitude, position.speed_kmh);
-    if (length <= 0 || length >= static_cast<int>(sizeof(json))) return false;
+        position.latitude, position.longitude, position.speed_kmh, is_wifi ? "true" : "false");
+    if (length <= 0 || length >= static_cast<int>(sizeof(json))) return {};
+    return std::string(json, length);
+}
+
+bool send_position_lte(const Position& position) {
+    const auto json = position_json(position, false);
+    if (json.empty()) return false;
 
     if (*telemetry::sim_apn) {
         const std::string apn = std::string("AT+CGDCONT=1,\"IP\",\"") + telemetry::sim_apn + "\"";
@@ -349,9 +379,106 @@ bool send_position(const Position& position) {
         puts("Blad uruchamiania HTTP. Sprawdz transmisje danych i APN.");
         return false;
     }
-    const bool sent = post_position_json(json, static_cast<size_t>(length));
+    const bool sent = post_position_json(json.data(), json.size());
     send_modem_command("AT+HTTPTERM", 3000);
     return sent;
+}
+
+bool near_home(const Position& position) {
+    constexpr double metersPerDegree = 111195.0;
+    constexpr double radiansPerDegree = 0.017453292519943295;
+    const double north = (position.latitude - homeLatitude) * metersPerDegree;
+    const double east = (position.longitude - homeLongitude) * metersPerDegree *
+                        std::cos(homeLatitude * radiansPerDegree);
+    return std::hypot(north, east) <= wifi_settings::home_radius_m;
+}
+
+bool post_wifi_position(const Position& position) {
+    const auto json = position_json(position, true);
+    if (json.empty()) return false;
+
+    esp_http_client_config_t config{};
+    config.url = coordinatesUrl;
+    config.cert_pem = supabase_ca_pem;
+    config.method = HTTP_METHOD_POST;
+    config.timeout_ms = 5000;
+    config.disable_auto_redirect = true;
+    const auto client = esp_http_client_init(&config);
+    if (!client) return false;
+
+    const bool success =
+        esp_http_client_set_header(client, "Content-Type", "application/json") == ESP_OK &&
+        esp_http_client_set_header(client, "apikey", telemetry::supabase_publishable_key) == ESP_OK &&
+        esp_http_client_set_post_field(client, json.data(), json.size()) == ESP_OK &&
+        esp_http_client_perform(client) == ESP_OK;
+    const int status = esp_http_client_get_status_code(client);
+    esp_http_client_cleanup(client);
+    printf("Supabase POST przez Wi-Fi: %d\n", status);
+    return success && status >= 200 && status < 300;
+}
+
+constexpr EventBits_t WifiHasIp = BIT0;
+
+void on_wifi_ip(void* arg, esp_event_base_t, int32_t, void*) {
+    xEventGroupSetBits(static_cast<EventGroupHandle_t>(arg), WifiHasIp);
+}
+
+bool send_home_over_wifi(const Position& gps_position) {
+    wifi_config_t station{};
+    static_assert(sizeof(wifi_settings::ssid) - 1 <= sizeof(station.sta.ssid), "SSID too long");
+    static_assert(sizeof(wifi_settings::password) - 1 <= sizeof(station.sta.password), "Wi-Fi password too long");
+    memcpy(station.sta.ssid, wifi_settings::ssid, sizeof(wifi_settings::ssid) - 1);
+    memcpy(station.sta.password, wifi_settings::password, sizeof(wifi_settings::password) - 1);
+    station.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+
+    if (esp_netif_init() != ESP_OK || esp_event_loop_create_default() != ESP_OK) return false;
+    auto* netif = esp_netif_create_default_wifi_sta();
+    wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
+    init.nvs_enable = false;
+    const bool initialized = esp_wifi_init(&init) == ESP_OK;
+    const auto events = xEventGroupCreate();
+    esp_event_handler_instance_t ip_handler{};
+    const bool registered = initialized && events &&
+        esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                            on_wifi_ip, events, &ip_handler) == ESP_OK;
+    const bool started = registered &&
+        esp_wifi_set_mode(WIFI_MODE_STA) == ESP_OK &&
+        esp_wifi_set_config(WIFI_IF_STA, &station) == ESP_OK &&
+        esp_wifi_start() == ESP_OK;
+
+    bool sent = false;
+    if (started && esp_wifi_connect() == ESP_OK &&
+        (xEventGroupWaitBits(events, WifiHasIp, pdFALSE, pdTRUE,
+                             pdMS_TO_TICKS(wifiConnectTimeoutMs)) & WifiHasIp)) {
+        Position home = gps_position;
+        home.latitude = homeLatitude;
+        home.longitude = homeLongitude;
+        sent = post_wifi_position(home);
+    }
+
+    if (started) esp_wifi_stop();
+    if (registered) esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, ip_handler);
+    if (initialized) esp_wifi_deinit();
+    esp_netif_destroy_default_wifi(netif);
+    esp_event_loop_delete_default();
+    if (events) vEventGroupDelete(events);
+    return sent;
+}
+
+bool report_position() {
+    Position position{};
+    const bool has_fix = get_gps_position(position);
+    send_modem_command("AT+CGNSSPWR=0", 3000);
+    if (!has_fix) return false;
+
+    if (wifi_settings::ssid[0] && near_home(position)) {
+        if (send_home_over_wifi(position)) return true;
+        puts("Wi-Fi nie dostarczylo pozycji. Ponawiam GPS przed LTE.");
+        Position fresh_position{};
+        if (get_gps_position(fresh_position, retryFixTimeoutMs)) position = fresh_position;
+        send_modem_command("AT+CGNSSPWR=0", 3000);
+    }
+    return send_position_lte(position);
 }
 
 void init_accelerometer() {
@@ -388,7 +515,7 @@ void init_gps_modem() {
     gpio_set_level(GPIO_NUM_14, 0);
 }
 
-void configure_adxl_interuptions() {
+void configure_adxl_activity() {
     write_i2c_reg(ADXL::INT_ENABLE, ADXL::INTERRUPTS_DISABLED);
     write_i2c_reg(ADXL::POWER_CTL, ADXL::STANDBY);
     write_i2c_reg(ADXL::DATA_FORMAT, ADXL::FULL_RESOLUTION_2G);
@@ -400,13 +527,12 @@ void configure_adxl_interuptions() {
     wait_ms(100);
     read_i2c_reg(ADXL::INT_SOURCE);
     write_i2c_reg(ADXL::INT_ENABLE, ADXL::ACTIVITY_INTERRUPT_ENABLED);
+}
 
-    do {
-        read_i2c_reg(ADXL::INT_SOURCE);
-        wait_ms(100);
-    } while (gpio_get_level(motionPin));
-
-    ESP_ERROR_CHECK(esp_sleep_enable_ext0_wakeup(motionPin, 1));
+bool detect_motion() {
+    read_i2c_reg(ADXL::INT_SOURCE);
+    wait_ms(motionWindowMs);
+    return (read_i2c_reg(ADXL::INT_SOURCE) & ADXL::ACTIVITY_INTERRUPT_ENABLED) != 0;
 }
 
 extern "C" void app_main() {
@@ -418,12 +544,11 @@ extern "C" void app_main() {
         return;
     }
 
-    if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
-        read_i2c_reg(ADXL::INT_SOURCE);
-        Position position;
-        const bool has_fix = get_gps_position(position);
-        send_modem_command("AT+CGNSSPWR=0", 3000);
-        if (has_fix && !send_position(position)) puts("Nie wyslano pozycji.");
+    configure_adxl_activity();
+    const auto wakeup = esp_sleep_get_wakeup_cause();
+    const bool reporting = wakeup == ESP_SLEEP_WAKEUP_EXT0 || wakeup == ESP_SLEEP_WAKEUP_TIMER;
+    if (reporting) {
+        if (!report_position()) puts("Nie wyslano pozycji.");
     } else {
         puts("Start. Przygotowuje czuwanie.");
     }
@@ -433,9 +558,16 @@ extern "C" void app_main() {
         wait_ms(3000);
     }
 
-    configure_adxl_interuptions();
-    
-    puts("Czuwanie. Porusz czujnikiem.");
+    if (reporting && detect_motion()) {
+        write_i2c_reg(ADXL::INT_ENABLE, ADXL::INTERRUPTS_DISABLED);
+        write_i2c_reg(ADXL::POWER_CTL, ADXL::STANDBY);
+        ESP_ERROR_CHECK(esp_sleep_enable_timer_wakeup(shortSleepUs));
+        puts("Ruch. Uspienie na minute.");
+    } else {
+        ESP_ERROR_CHECK(esp_sleep_enable_ext0_wakeup(motionPin, 1));
+        ESP_ERROR_CHECK(esp_sleep_enable_timer_wakeup(longSleepUs));
+        puts("Czuwanie. Wybudzenie przez ruch lub po 30 minutach.");
+    }
     fflush(stdout);
-    esp_deep_sleep_start();  // Nastepny ruch ponownie uruchomi app_main().
+    esp_deep_sleep_start();
 }
