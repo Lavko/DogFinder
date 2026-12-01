@@ -1,4 +1,4 @@
-idf_component_register(SRCS "adxl345.cpp" "main.cpp" INCLUDE_DIRS "."
+idf_component_register(SRCS "payload_helper.cpp" "dog_finder_app.cpp" "adxl345.cpp" "main.cpp" "modem.cpp" INCLUDE_DIRS "."
     PRIV_REQUIRES esp_driver_i2c esp_driver_gpio esp_driver_uart esp_timer esp_hw_support
                   esp_event esp_http_client esp_netif esp_wifi)
 
